@@ -11,9 +11,15 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import jwt
 import requests
+
+
+VERIFY_DEPS_CONTEXT = "ci/prow/verify-deps"
+VERIFY_DEPS_TIMEOUT_SECONDS = 20 * 60
+VERIFY_DEPS_POLL_SECONDS = 15
 
 
 class Status(Enum):
@@ -113,6 +119,95 @@ def _clone(
         return None
 
 
+def _github_api(token: str, method: str, path: str, **kwargs: Any) -> Any:
+    response = requests.request(
+        method,
+        f"https://api.github.com{path}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        },
+        timeout=30,
+        **kwargs,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def _verify_deps_pr(token: str, entry: RepoEntry, commit: str) -> str:
+    # Prow runs this check only on PRs targeting the destination branch.
+    # The GitHub App needs Pull requests: write to create the PR.
+    path = f"/repos/{entry.org}/{entry.repo}/pulls"
+    pulls = _github_api(
+        token,
+        "GET",
+        path,
+        params={
+            "state": "open",
+            "head": f"{entry.org}:{entry.source}",
+            "base": entry.destination,
+        },
+    )
+    if pulls:
+        pr = pulls[0]
+        if pr["head"]["sha"] != commit:
+            raise RuntimeError("source branch advanced while preparing the verification PR")
+        if pr["draft"]:
+            raise RuntimeError(f"verification PR is a draft, so Prow will not run: {pr['html_url']}")
+        return pr["html_url"]
+
+    pr = _github_api(
+        token,
+        "POST",
+        path,
+        json={
+            "title": (
+                f"WIP: Verify dependencies before fast-forwarding "
+                f"{entry.source} to {entry.destination}"
+            ),
+            "head": entry.source,
+            "base": entry.destination,
+            "body": (
+                f"Automated PR to run the required `{VERIFY_DEPS_CONTEXT}` check "
+                f"on `{entry.source}` before fast-forwarding `{entry.destination}`. "
+                "Please do not merge this PR; the fast-forward job will push the "
+                "checked commit without changing its history."
+            ),
+        },
+    )
+    if pr["head"]["sha"] != commit:
+        raise RuntimeError("source branch advanced while creating the verification PR")
+    return pr["html_url"]
+
+
+def _wait_for_verify_deps(token: str, entry: RepoEntry, commit: str) -> None:
+    deadline = time.monotonic() + VERIFY_DEPS_TIMEOUT_SECONDS
+    job_name = f"pull-ci-{entry.org}-{entry.repo}-{entry.destination}-verify-deps"
+    path = f"/repos/{entry.org}/{entry.repo}/commits/{commit}/status"
+
+    while True:
+        statuses = _github_api(token, "GET", path)["statuses"]
+        check = next(
+            (
+                status
+                for status in statuses
+                if status["context"] == VERIFY_DEPS_CONTEXT
+                and job_name in (status.get("target_url") or "")
+            ),
+            None,
+        )
+        if check:
+            if check["state"] == "success":
+                return
+            if check["state"] in ("failure", "error"):
+                raise RuntimeError(
+                    f"{VERIFY_DEPS_CONTEXT} {check['state']}: {check.get('target_url')}"
+                )
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"timed out waiting for {VERIFY_DEPS_CONTEXT}")
+        time.sleep(VERIFY_DEPS_POLL_SECONDS)
+
+
 def fast_forward(app: GitHubApp, entry: RepoEntry) -> Result:
     token = app.get_token(entry.org)
     repo_url = f"https://x-access-token:{token}@github.com/{entry.org}/{entry.repo}.git"
@@ -153,7 +248,33 @@ def fast_forward(app: GitHubApp, entry: RepoEntry) -> Result:
         try:
             _run(["git", "push", "origin", entry.destination], cwd=repo_dir)
         except subprocess.CalledProcessError as e:
-            return Result(entry, Status.FAILED, f"fast-forwarded locally but push failed: {_stderr(e)}")
+            if f'Required status check "{VERIFY_DEPS_CONTEXT}"' not in e.stderr:
+                return Result(
+                    entry,
+                    Status.FAILED,
+                    f"fast-forwarded locally but push failed: {_stderr(e)}",
+                )
+
+            try:
+                pr_url = _verify_deps_pr(token, entry, after)
+                print(f"  waiting for {VERIFY_DEPS_CONTEXT}: {pr_url}", flush=True)
+                _wait_for_verify_deps(token, entry, after)
+                _run(["git", "push", "origin", entry.destination], cwd=repo_dir)
+            except (
+                requests.RequestException,
+                RuntimeError,
+                TimeoutError,
+                subprocess.CalledProcessError,
+            ) as error:
+                if isinstance(error, subprocess.CalledProcessError):
+                    message = _stderr(error)
+                else:
+                    message = _sanitize(str(error))
+                return Result(
+                    entry,
+                    Status.FAILED,
+                    f"could not fast-forward after verification: {message}",
+                )
 
         return Result(entry, Status.FORWARDED, f"{count} commit(s)\n{log}")
 
